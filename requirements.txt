@@ -1,0 +1,5 @@
+numpy>=2.0
+pyarrow>=17
+shapely>=2.0
+truststore>=0.9
+boto3>=1.36

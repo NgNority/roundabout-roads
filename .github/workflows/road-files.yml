@@ -1,0 +1,112 @@
+name: Road files
+
+# Builds the road files once a month, checks them against the published ones, and publishes them on
+# GitHub Pages. The files are not committed.
+on:
+  schedule:
+    # Overture releases a new map in the middle of the month.
+    - cron: "17 9 22 * *"
+  workflow_dispatch:
+    inputs:
+      accept:
+        description: Codes of held places to publish anyway, separated by spaces
+        type: string
+      force:
+        description: Publish even if the whole build looks wrong
+        type: boolean
+      first:
+        description: Nothing is published yet
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: road-files
+
+jobs:
+  build:
+    name: Build and check
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      held: ${{ steps.check.outputs.held }}
+      summary: ${{ steps.check.outputs.summary }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Build
+        run: |
+          /usr/bin/time -v python3 build_canada.py \
+            --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/out"
+          du -sh "$RUNNER_TEMP/work" "$RUNNER_TEMP/out"
+      - name: Check
+        id: check
+        env:
+          ACCEPT: ${{ inputs.accept }}
+          FORCE: ${{ inputs.force }}
+          FIRST: ${{ inputs.first }}
+        run: |
+          options=(--published-at "https://$GITHUB_REPOSITORY_OWNER.github.io/${GITHUB_REPOSITORY#*/}")
+          if [ "$FIRST" = true ]; then options=(); fi
+          read -ra codes <<< "$ACCEPT"
+          if [ "${#codes[@]}" -gt 0 ]; then options+=(--accept "${codes[@]}"); fi
+          if [ "$FORCE" = true ]; then options+=(--force); fi
+          status=0
+          python3 publish.py "$RUNNER_TEMP/out" "$RUNNER_TEMP/site" "${options[@]}" \
+            > "$RUNNER_TEMP/publish.log" || status=$?
+          cat "$RUNNER_TEMP/publish.log"
+          # 3 means that some places were held back and the rest can go out.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then exit "$status"; fi
+          echo "held=$([ "$status" -eq 3 ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+          echo "summary=$(tail -n 1 "$RUNNER_TEMP/publish.log")" >> "$GITHUB_OUTPUT"
+          du -sh "$RUNNER_TEMP/site"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ runner.temp }}/site
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
+
+  record:
+    name: Record
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      # GitHub stops the monthly run of a public repository that has had no commits for 60 days.
+      - name: Note the build in builds.md
+        env:
+          SUMMARY: ${{ needs.build.outputs.summary }}
+        run: |
+          echo "- $(date -u +%F): $SUMMARY" >> builds.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add builds.md
+          git commit -m "Note the build of $(date -u +%F)"
+          git push
+      # So that GitHub sends an email. Everything else is published by now.
+      - name: Fail if places were held back
+        if: needs.build.outputs.held == 'yes'
+        run: |
+          echo "::error::Some places changed too much and kept their old version. The Check step lists them."
+          exit 1
